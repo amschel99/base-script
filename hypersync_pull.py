@@ -70,20 +70,23 @@ class HyperSync:
         self.s.headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         self.bytes = 0
 
-    def query(self, body):
-        for attempt in range(8):
+    def query(self, body, attempts=12):
+        last = None
+        for attempt in range(attempts):
             try:
-                r = self.s.post(self.url, data=json.dumps(body), timeout=120)
-            except requests.RequestException:
-                time.sleep(2 ** attempt); continue
+                r = self.s.post(self.url, data=json.dumps(body), timeout=180)
+            except requests.RequestException as e:
+                last = type(e).__name__
+                time.sleep(min(120, 2 ** attempt)); continue
             if r.status_code == 401:
                 sys.exit("HyperSync rejected the token (401). Check HYPERSYNC_TOKEN.")
-            if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(min(60, 2 ** attempt)); continue
+            if r.status_code in (408, 429, 500, 502, 503, 504):
+                last = f"HTTP {r.status_code}"
+                time.sleep(min(120, 2 ** attempt)); continue
             r.raise_for_status()
             self.bytes += len(r.content)
             return r.json()
-        raise RuntimeError("HyperSync kept failing; try again later (free-tier rate limit?).")
+        raise RuntimeError(f"HyperSync kept failing ({last}); try again later (free-tier rate limit?).")
 
     def height(self):
         for attempt in range(8):
@@ -334,22 +337,45 @@ def classify_code(rpc, c, addrs, batch=100):
     print(file=sys.stderr)
 
 
-def mark_4337(hs, c, chunk_size=2000):
-    """other_contract wallets with UserOperationEvent activity (EntryPoint v0.6/v0.7) -> 4337."""
+def mark_4337(hs, c, chunk_size=250):
+    """other_contract wallets with UserOperationEvent activity (EntryPoint v0.6/v0.7) -> 4337.
+    Batches that HyperSync keeps rejecting are split in half; a single wallet that still cannot be
+    checked is left as 'other_contract' with has_uo = -1 (unknown) and counted in the log."""
     todo = [r[0] for r in c.execute("SELECT addr FROM wallets WHERE kind='other_contract' AND has_uo IS NULL")]
+    if not todo:
+        return
     tip = hs.height()
-    for i in range(0, len(todo), chunk_size):
-        chunk = todo[i:i + chunk_size]
+    unknown = 0
+
+    def check(chunk):
+        nonlocal unknown
         body = {"logs": [{"address": ENTRYPOINTS, "topics": [[USEROP_EVENT], [], [pad(b2h(x)) for x in chunk]]}],
                 "field_selection": {"log": ["topic2"]}}
         found = set()
-        for logs, _, _ in hs.stream(body, 0, tip + 1):
-            found.update(unpad(lg["topic2"]) for lg in logs if lg.get("topic2"))
+        try:
+            for logs, _, _ in hs.stream(body, 0, tip + 1):
+                found.update(unpad(lg["topic2"]) for lg in logs if lg.get("topic2"))
+        except RuntimeError as e:
+            if len(chunk) > 1:
+                print(f"\n  4337 batch of {len(chunk)} failed ({e}); splitting", file=sys.stderr)
+                h = len(chunk) // 2
+                check(chunk[:h]); check(chunk[h:])
+                return
+            unknown += 1
+            c.execute("UPDATE wallets SET has_uo=-1 WHERE addr=?", (chunk[0],)); c.commit()
+            return
         c.executemany("UPDATE wallets SET kind='4337', has_uo=1 WHERE addr=?", [(h2b(a),) for a in found])
         c.executemany("UPDATE wallets SET has_uo=0 WHERE addr=? AND has_uo IS NULL", [(x,) for x in chunk])
         c.commit()
-        print(f"\r  4337 check {min(i + chunk_size, len(todo)):,}/{len(todo):,}", end="", file=sys.stderr)
+
+    for i in range(0, len(todo), chunk_size):
+        check(todo[i:i + chunk_size])
+        n4337 = c.execute("SELECT COUNT(*) FROM wallets WHERE kind='4337'").fetchone()[0]
+        print(f"\r  4337 check {min(i + chunk_size, len(todo)):,}/{len(todo):,}  (4337 found so far: {n4337:,})",
+              end="", file=sys.stderr)
     print(file=sys.stderr)
+    if unknown:
+        print(f"  {unknown:,} contract wallet(s) could not be checked for 4337 (left out).", file=sys.stderr)
 
 
 def phase_classify(a, hs, rpc, c):

@@ -76,6 +76,8 @@ def main():
     hs = hp.HyperSync(a.hypersync, hp.load_token())
     print("Classifying senders (eth_getCode / Safe owners)...", flush=True)
     hp.classify_code(rpc, c, senders)
+    k0 = dict(c.execute("SELECT kind, COUNT(*) FROM wallets GROUP BY kind").fetchall())
+    print(f"Sender wallet types (before 4337 check): {k0}", flush=True)
     print("4337 check for sender contracts...", flush=True)
     hp.mark_4337(hs, c)
     ok = "('7702','Safe','4337')"
