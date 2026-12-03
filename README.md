@@ -28,7 +28,7 @@ The total is whatever the filters produce. Nothing is tuned toward a target.
    - `HYPERSYNC_TOKEN`: your Envio HyperSync token
    - `ACCESS_KEY`: a long random string (protects the endpoints)
    - `START_DATE` = `2025-12-01`, `END_DATE` = `2026-12-01` (end is exclusive)
-   - optional: `RPC_URL` (default `https://mainnet.base.org`)
+   - optional: `RPC_URL` (default `https://mainnet.base.org`), `USDC_WORKERS` (parallel downloads, default 4)
 5. **Settings → Networking → Generate Domain**.
 
 Changing `START_DATE`/`END_DATE` later wipes the old data and starts over.
@@ -59,4 +59,3 @@ python -u app.py          # then open http://localhost:8080/status?key=YOUR_KEY
 - Wallet type is read at the latest block, not at transfer time.
 - `match_probability` is a heuristic pattern score, not a calibrated probability.
 - Bands overlap in $50–$1,000; those rows are banded by the sender's median ticket (< $100 = B).
-# base-script

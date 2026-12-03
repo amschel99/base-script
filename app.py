@@ -160,7 +160,7 @@ def db_progress():
     if not os.path.exists(DB_FILE):
         return {}
     try:
-        c = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=2)
+        c = sqlite3.connect(DB_FILE, timeout=5)   # normal connection so it sees the latest WAL commits
         meta = dict(c.execute("SELECT k, v FROM meta").fetchall())
         c.close()
     except Exception as e:
@@ -203,6 +203,7 @@ class Handler(BaseHTTPRequestHandler):
         b = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
@@ -226,7 +227,8 @@ class Handler(BaseHTTPRequestHandler):
                 "started": st.get("started"),
                 "finished": st.get("finished"),
                 "usdc": db_progress(),
-                "last_progress": next((l for l in reversed(log_tail) if l.startswith("[progress]")), None),
+                "last_progress": next((l for l in reversed(log_tail) if "%" in l and "rows so far" in l), None),
+                "checked_at": datetime.now(timezone.utc).isoformat(),
                 "downloads": {k: f"/download/{k}?key=..." for k, fn in FILES.items()
                               if os.path.exists(os.path.join(DATA, fn))},
                 "funnel": read_funnel(),
@@ -234,6 +236,28 @@ class Handler(BaseHTTPRequestHandler):
                                           if os.path.isfile(os.path.join(DATA, f))) / 1e9, 2),
             }
             return self._send(200, json.dumps(body, indent=2))
+        if u.path == "/peek":
+            # latest raw transfers stored so far (unclassified: not yet filtered for wallet type or USDC-only)
+            n = min(int(q.get("n", ["20"])[0]), 500)
+            if not os.path.exists(DB_FILE):
+                return self._send(200, json.dumps({"stored": [], "note": "no data yet"}))
+            try:
+                c = sqlite3.connect(DB_FILE, timeout=5)
+                rows = c.execute("SELECT blk, ts, frm, too, amt FROM transfers ORDER BY blk DESC, li DESC LIMIT ?",
+                                 (n,)).fetchall()
+                wallets = dict(c.execute("SELECT kind, COUNT(*) FROM wallets GROUP BY kind").fetchall()) \
+                    if c.execute("SELECT name FROM sqlite_master WHERE name='wallets'").fetchone() else {}
+                c.close()
+            except Exception as e:
+                return self._send(500, json.dumps({"error": str(e)}))
+            out = [{"block": b, "time_utc": datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "from": "0x" + f.hex(), "to": "0x" + t2.hex(), "amount_usdc": round(a_, 6)}
+                   for b, t, f, t2, a_ in rows]
+            return self._send(200, json.dumps({
+                "note": "Raw $1-$50,000 USDC transfers stored so far. Not yet filtered: wallet types and USDC-only "
+                        "are checked in the classify/history phases after the download finishes.",
+                "wallet_types_classified_so_far": wallets,
+                "latest_stored": out}, indent=2))
         if u.path == "/logs":
             n = int(q.get("n", ["200"])[0])
             with lock:

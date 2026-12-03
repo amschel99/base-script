@@ -225,35 +225,76 @@ def phase_probe(a, hs, rpc, c):
     print("If that is too much, run the next phases on a shorter window with --start/--end and say so in the results.")
 
 
-def phase_usdc(a, hs, rpc, c):
-    start, end = window_blocks(c, rpc, a.start, a.end)
-    cur = int(meta_get(c, "usdc_next", start))
-    n_all = int(meta_get(c, "n_all", 0)); v_all = float(meta_get(c, "v_all", 0))
-    n_nd = int(meta_get(c, "n_nodust", 0)); v_nd = float(meta_get(c, "v_nodust", 0))
-    t0, done0 = time.time(), cur
-    for logs, ts, nxt in hs.stream(USDC_BODY, cur, end):
-        rows = []
+def _usdc_worker(args):
+    """Runs in a child process: pulls one block segment and sends parsed pages to the parent."""
+    seg, frm_blk, to_blk, url, token, q = args
+    hs = HyperSync(url, token)
+    for logs, ts, nxt in hs.stream(USDC_BODY, frm_blk, to_blk):
+        rows, n_all, v_all, n_nd, v_nd = [], 0, 0.0, 0, 0.0
         for lg in logs:
             if not lg.get("topic1") or not lg.get("topic2"):
                 continue
             amt = int(lg["data"], 16) / 1e6
             n_all += 1; v_all += amt
-            frm, to = unpad(lg["topic1"]), unpad(lg["topic2"])
-            if amt < 0.25 or frm == to or int(frm, 16) == 0 or int(to, 16) == 0:
+            f, t = lg["topic1"][-40:], lg["topic2"][-40:]
+            if amt < 0.25 or f == t or int(f, 16) == 0 or int(t, 16) == 0:
                 continue
             n_nd += 1; v_nd += amt
             if amt < 1 or amt > 50000:
                 continue
             rows.append((lg["block_number"], lg["log_index"], ts.get(lg["block_number"], 0),
-                         None, h2b(frm), h2b(to), amt))
-        c.executemany("INSERT OR IGNORE INTO transfers VALUES(?,?,?,?,?,?,?)", rows)
-        meta_set(c, "usdc_next", nxt); meta_set(c, "n_all", n_all); meta_set(c, "v_all", v_all)
-        meta_set(c, "n_nodust", n_nd); meta_set(c, "v_nodust", v_nd)
-        c.commit()
-        pct = (nxt - start) / max(1, end - start) * 100
-        rate = (nxt - done0) / max(1e-9, time.time() - t0)
-        eta = (end - nxt) / max(1e-9, rate) / 3600
-        print(f"\r  {pct:5.1f}%  block {nxt}  rows so far {n_all:,}  ETA {eta:,.1f} h", end="", file=sys.stderr)
+                         None, bytes.fromhex(f), bytes.fromhex(t), amt))
+        q.put((seg, min(nxt, to_blk), rows, n_all, v_all, n_nd, v_nd))
+    q.put((seg, None, None, 0, 0, 0, 0))
+
+
+def phase_usdc(a, hs, rpc, c):
+    import multiprocessing as mp
+    start, end = window_blocks(c, rpc, a.start, a.end)
+    workers = max(1, int(os.environ.get("USDC_WORKERS", a.workers)))
+    plan = meta_get(c, "usdc_plan")
+    if plan:
+        segs = json.loads(plan)                     # [[seg_start, seg_end], ...]
+    else:
+        first = int(meta_get(c, "usdc_next", start))  # resume an older single-cursor run
+        step = max(1, (end - first) // workers)
+        bounds = [first + k * step for k in range(workers)] + [end]
+        segs = [[bounds[k], bounds[k + 1]] for k in range(workers)]
+        if first > start:
+            segs.insert(0, [start, first])           # already done
+            meta_set(c, "usdc_seg0_next", first)
+        meta_set(c, "usdc_plan", json.dumps(segs)); c.commit()
+    nxt = {k: int(meta_get(c, f"usdc_seg{k}_next", s0)) for k, (s0, e0) in enumerate(segs)}
+    todo = [(k, nxt[k], e0) for k, (s0, e0) in enumerate(segs) if nxt[k] < e0]
+    n_all = int(meta_get(c, "n_all", 0)); v_all = float(meta_get(c, "v_all", 0))
+    n_nd = int(meta_get(c, "n_nodust", 0)); v_nd = float(meta_get(c, "v_nodust", 0))
+    total = end - start
+    done_blocks = lambda: sum(min(nxt[k], e0) - s0 for k, (s0, e0) in enumerate(segs))
+    print(f"USDC pull: {len(todo)} segment(s) left, {workers} parallel worker(s).", file=sys.stderr)
+    if todo:
+        token = load_token()
+        m = mp.Manager(); q = m.Queue(maxsize=64)
+        pool = mp.Pool(len(todo))
+        res = pool.map_async(_usdc_worker, [(k, f0, e0, a.hypersync, token, q) for k, f0, e0 in todo])
+        live, t0, d0 = len(todo), time.time(), done_blocks()
+        while live:
+            seg, n, rows, na, va, nn, vn = q.get()
+            if n is None:
+                live -= 1; continue
+            c.executemany("INSERT OR IGNORE INTO transfers VALUES(?,?,?,?,?,?,?)", rows)
+            nxt[seg] = n
+            n_all += na; v_all += va; n_nd += nn; v_nd += vn
+            meta_set(c, f"usdc_seg{seg}_next", n)
+            meta_set(c, "n_all", n_all); meta_set(c, "v_all", v_all)
+            meta_set(c, "n_nodust", n_nd); meta_set(c, "v_nodust", v_nd)
+            meta_set(c, "usdc_next", start + done_blocks())   # overall progress for /status
+            c.commit()
+            d = done_blocks()
+            rate = (d - d0) / max(1e-9, time.time() - t0)
+            eta = (total - d) / max(1e-9, rate) / 3600
+            print(f"\r  {d / max(1, total) * 100:5.1f}%  rows so far {n_all:,}  ETA {eta:,.1f} h   ", end="", file=sys.stderr)
+        res.get(); pool.close(); pool.join()
+    meta_set(c, "usdc_next", end); c.commit()
     print("\nUSDC pull complete.", file=sys.stderr)
 
 
@@ -479,6 +520,7 @@ def main():
     ap.add_argument("--end", default="2026-12-01", help="exclusive")
     ap.add_argument("--rpc", default="https://mainnet.base.org")
     ap.add_argument("--hypersync", default="https://base.hypersync.xyz")
+    ap.add_argument("--workers", type=int, default=4, help="parallel downloads for the usdc phase (env USDC_WORKERS)")
     a = ap.parse_args()
     c = db()
     hs = HyperSync(a.hypersync, load_token())
