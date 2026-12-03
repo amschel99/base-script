@@ -31,6 +31,7 @@ ENTRYPOINTS = ["0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789",   # v0.6
                "0x0000000071727de22e5e9d8baf0edac6f37da032"]   # v0.7
 MASTERCOPY_SEL = "a619486e"
 SEL_GET_OWNERS, SEL_GET_THRESHOLD = "0xa0e67e2b", "0xe75235b8"
+SEL_ENTRYPOINT = "0xb0d691fe"   # entryPoint()
 INFRA_COUNTERPARTIES = 200
 DB = "pull.db"
 
@@ -331,6 +332,17 @@ def classify_code(rpc, c, addrs, batch=100):
                 rows.append((x, "Safe" if (o == 1 and t == 1) else "Safe-multisig", f"owners={o};threshold={t}", None))
             else:
                 rows.append((x, "other_contract", "", None))
+        # fast ERC-4337 test: smart accounts expose entryPoint(); v0.6 / v0.7 EntryPoint => 4337
+        others = [r[0] for r in rows if r[1] == "other_contract"]
+        if others:
+            eps = rpc.batch([("eth_call", [{"to": b2h(x), "data": SEL_ENTRYPOINT}, "latest"]) for x in others])
+            epmap = {}
+            for x, res in zip(others, eps):
+                if res and len(res) >= 66:
+                    ep = "0x" + res[-40:].lower()
+                    if ep in ENTRYPOINTS:
+                        epmap[x] = ep
+            rows = [(r[0], "4337", f"entryPoint={epmap[r[0]]}", 2) if r[0] in epmap else r for r in rows]
         c.executemany("INSERT OR REPLACE INTO wallets VALUES(?,?,?,?)", rows)
         c.commit()
         print(f"\r  getCode {min(i + batch, len(todo)):,}/{len(todo):,}", end="", file=sys.stderr)
@@ -341,6 +353,8 @@ def mark_4337(hs, c, chunk_size=250):
     """other_contract wallets with UserOperationEvent activity (EntryPoint v0.6/v0.7) -> 4337.
     Batches that HyperSync keeps rejecting are split in half; a single wallet that still cannot be
     checked is left as 'other_contract' with has_uo = -1 (unknown) and counted in the log."""
+    if os.environ.get("FULL_4337_SCAN", "0") != "1":
+        return   # default: 4337 decided by entryPoint() in classify_code (fast); set FULL_4337_SCAN=1 for the slow scan
     todo = [r[0] for r in c.execute("SELECT addr FROM wallets WHERE kind='other_contract' AND has_uo IS NULL")]
     if not todo:
         return
@@ -413,37 +427,56 @@ def final_pairs_sql():
         AND t.frm NOT IN (SELECT addr FROM infra) AND t.too NOT IN (SELECT addr FROM infra)"""
 
 
-def phase_history(a, hs, rpc, c, chunk_size=1000):
+def phase_history(a, hs, rpc, c, chunk_size=200):
+    """Full-history ERC-20 check. Batches HyperSync keeps rejecting are split; a wallet that still
+    cannot be checked is recorded as unknown (other_sent = -1) and is NOT counted as USDC-only."""
     addrs = sorted({r[0] for r in c.execute(f"SELECT frm FROM ({final_pairs_sql()})")} |
                    {r[0] for r in c.execute(f"SELECT too FROM ({final_pairs_sql()})")})
     todo = [x for x in addrs if not c.execute("SELECT 1 FROM tokens WHERE addr=?", (x,)).fetchone()]
     print(f"Full-history token check for {len(todo):,} wallets...", file=sys.stderr)
     tip = hs.height()
-    for i in range(0, len(todo), chunk_size):
-        chunk = todo[i:i + chunk_size]
+    unknown = 0
+
+    def check(chunk):
+        nonlocal unknown
         padded = [pad(b2h(x)) for x in chunk]
         cset = {b2h(x) for x in chunk}
         body = {"logs": [{"topics": [[TRANSFER], padded]}, {"topics": [[TRANSFER], [], padded]}],
                 "field_selection": {"log": ["address", "topic1", "topic2", "topic3"]}}
         sent, recv, nft = defaultdict(set), defaultdict(set), defaultdict(int)
-        for logs, _, _ in hs.stream(body, 0, tip + 1):
-            for lg in logs:
-                tok = lg["address"].lower()
-                f = unpad(lg["topic1"]) if lg.get("topic1") else None
-                t = unpad(lg["topic2"]) if lg.get("topic2") else None
-                if lg.get("topic3"):          # ERC-721 style (4 topics): NFT, counted separately
-                    for w in (f, t):
-                        if w in cset: nft[w] += 1
-                    continue
-                if tok == USDC:
-                    continue
-                if f in cset: sent[f].add(tok)
-                if t in cset: recv[t].add(tok)
+        try:
+            for logs, _, _ in hs.stream(body, 0, tip + 1):
+                for lg in logs:
+                    tok = lg["address"].lower()
+                    f = unpad(lg["topic1"]) if lg.get("topic1") else None
+                    t = unpad(lg["topic2"]) if lg.get("topic2") else None
+                    if lg.get("topic3"):          # ERC-721 style (4 topics): NFT, counted separately
+                        for w in (f, t):
+                            if w in cset: nft[w] += 1
+                        continue
+                    if tok == USDC:
+                        continue
+                    if f in cset: sent[f].add(tok)
+                    if t in cset: recv[t].add(tok)
+        except RuntimeError as e:
+            if len(chunk) > 1:
+                print(f"\n  history batch of {len(chunk)} failed ({e}); splitting", file=sys.stderr)
+                h = len(chunk) // 2
+                check(chunk[:h]); check(chunk[h:])
+                return
+            unknown += 1
+            c.execute("INSERT OR REPLACE INTO tokens VALUES(?,?,?,?)", (chunk[0], -1, -1, 0)); c.commit()
+            return
         c.executemany("INSERT OR REPLACE INTO tokens VALUES(?,?,?,?)",
                       [(h2b(w), len(sent[w]), len(recv[w]), nft[w]) for w in cset])
         c.commit()
+
+    for i in range(0, len(todo), chunk_size):
+        check(todo[i:i + chunk_size])
         print(f"\r  {min(i + chunk_size, len(todo)):,}/{len(todo):,}", end="", file=sys.stderr)
     print("\nHistory check complete.", file=sys.stderr)
+    if unknown:
+        print(f"  {unknown:,} wallet(s) could not be checked and are excluded.", file=sys.stderr)
 
 
 def phase_export(a, hs, rpc, c):
@@ -471,7 +504,7 @@ def phase_export(a, hs, rpc, c):
 
     def uo_class(addr):
         t = tok.get(addr)
-        if t is None or t[0] > 0:
+        if t is None or t[0] != 0:          # sent another token, or could not be checked (-1)
             return None
         return "strict" if t[1] == 0 else "spam_flag"
 

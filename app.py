@@ -40,7 +40,8 @@ STATE_FILE = os.path.join(DATA, "state.json")
 LOG_FILE = os.path.join(DATA, "pipeline.log")
 DB_FILE = os.path.join(DATA, "pull.db")
 FILES = {"candidates.csv": "candidates.csv", "funnel.csv": "funnel.csv", "sheet.xlsx": "base_usdc_remittance.xlsx",
-         "preview_candidates.csv": "preview/candidates.csv", "preview_funnel.csv": "preview/funnel.csv"}
+         "preview_candidates.csv": "preview/candidates.csv", "preview_funnel.csv": "preview/funnel.csv",
+         "preview_smart_wallets.csv": "preview/smart_wallets.csv"}
 
 last_day = (datetime.strptime(END, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 86400)
 LAST_DAY = datetime.fromtimestamp(last_day, timezone.utc).strftime("%Y-%m-%d")
@@ -282,6 +283,15 @@ class Handler(BaseHTTPRequestHandler):
             mp = os.path.join(PREVIEW_DIR, "preview_meta.json")
             if os.path.exists(mp):
                 res["meta"] = json.load(open(mp))
+            sw = os.path.join(PREVIEW_DIR, "smart_wallets.csv")
+            if os.path.exists(sw):
+                import csv
+                ws = list(csv.DictReader(open(sw, newline="")))
+                res["smart_wallets_found"] = len(ws)
+                res["smart_wallets_by_type"] = {k: sum(1 for r in ws if r["account_type"] == k)
+                                                for k in sorted({r["account_type"] for r in ws})}
+                res["smart_wallets_download"] = "/download/preview_smart_wallets.csv?key=..."
+                res["smart_wallets_sample"] = ws[:30]
             fp = os.path.join(PREVIEW_DIR, "funnel.csv")
             if os.path.exists(fp) and not running:
                 import csv

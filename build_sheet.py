@@ -227,6 +227,7 @@ def main():
         [f"Round-KES check uses a fixed rate of {a.kes_rate} KES/USD with 0.5% tolerance."],
         ["Bands overlap in the spec ($50-$1,000); rows in the overlap are banded by the sender's median ticket (< $100 = B)."],
         ["Wallet type is read at the latest block, not at transfer time."],
+        ["4337 = contract whose entryPoint() returns EntryPoint v0.6/v0.7 (UserOp history is not scanned unless FULL_4337_SCAN=1)."],
     ]
     for l in lines:
         ws_s.append(l)

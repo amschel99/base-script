@@ -30,7 +30,8 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     os.chdir(a.out)
-    for fn in ("pull.db", "pull.db-wal", "pull.db-shm", "candidates.csv", "funnel.csv", "preview_meta.json"):
+    for fn in ("pull.db", "pull.db-wal", "pull.db-shm", "candidates.csv", "funnel.csv", "preview_meta.json",
+               "smart_wallets.csv"):
         if os.path.exists(fn):
             os.remove(fn)
 
@@ -89,6 +90,15 @@ def main():
     kinds = dict(c.execute("SELECT kind, COUNT(*) FROM wallets GROUP BY kind").fetchall())
     print(f"Wallet types: {kinds}", flush=True)
 
+    import csv as _csv
+    with open("smart_wallets.csv", "w", newline="") as f:
+        w = _csv.writer(f)
+        w.writerow(["address", "account_type", "detail", "role"])
+        snd = set(senders)
+        for addr, kind, detail in c.execute(
+                f"SELECT addr, kind, detail FROM wallets WHERE kind IN {ok} ORDER BY kind"):
+            w.writerow([hp.b2h(addr), kind, detail, "sender" if addr in snd else "receiver"])
+    print("Wrote smart_wallets.csv", flush=True)
     print("Full-history token check (USDC-only)...", flush=True)
     hp.phase_history(None, hs, rpc, c)
 
