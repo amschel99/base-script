@@ -59,3 +59,4 @@ python -u app.py          # then open http://localhost:8080/status?key=YOUR_KEY
 - Wallet type is read at the latest block, not at transfer time.
 - `match_probability` is a heuristic pattern score, not a calibrated probability.
 - Bands overlap in $50–$1,000; those rows are banded by the sender's median ticket (< $100 = B).
+# base-script
