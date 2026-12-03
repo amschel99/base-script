@@ -160,14 +160,14 @@ def run_pipeline():
     log("Pipeline finished. Downloads are ready.")
 
 
-def start_preview(max_senders):
+def start_preview(max_senders, wallets_only=False, seed=42):
     global preview_proc
     if preview_proc and preview_proc.poll() is None:
         return False
     preview_tail.clear()
     cmd = [sys.executable, "-u", os.path.join(HERE, "preview.py"), "--db", DB_FILE, "--out", PREVIEW_DIR,
            "--rpc", RPC, "--hypersync", HYPERSYNC, "--max-senders", str(max_senders),
-           "--start", START, "--end", END]
+           "--start", START, "--end", END, "--seed", str(seed)] + (["--wallets-only"] if wallets_only else [])
     preview_proc = subprocess.Popen(cmd, cwd=DATA, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=os.environ.copy(), text=True, bufsize=1)
 
@@ -271,9 +271,14 @@ class Handler(BaseHTTPRequestHandler):
                                           if os.path.isfile(os.path.join(DATA, f))) / 1e9, 2),
             }
             return self._send(200, json.dumps(body, indent=2))
+        if u.path == "/preview/stop":
+            if preview_proc and preview_proc.poll() is None:
+                preview_proc.terminate()
+                return self._send(200, json.dumps({"stopped": True}))
+            return self._send(200, json.dumps({"stopped": False, "note": "no preview running"}))
         if u.path == "/preview/start":
             n = int(q.get("max_senders", ["20000"])[0])
-            started = start_preview(n)
+            started = start_preview(n, q.get("mode", [""])[0] == "wallets", int(q.get("seed", ["42"])[0]))
             return self._send(200, json.dumps({"started": started,
                 "note": "already running" if not started else "preview running on data downloaded so far",
                 "check": "/preview?key=..."}))

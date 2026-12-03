@@ -26,6 +26,9 @@ def main():
     ap.add_argument("--max-senders", type=int, default=20000)
     ap.add_argument("--start", default="")
     ap.add_argument("--end", default="")
+    ap.add_argument("--wallets-only", action="store_true",
+                    help="only classify wallet types (RPC only, no HyperSync); skips 4337-receiver/history/export")
+    ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -56,7 +59,7 @@ def main():
     senders = sorted({r[4] for r in keep})
     sampled = len(senders) > a.max_senders
     if sampled:
-        random.seed(42)
+        random.seed(a.seed)
         senders = sorted(random.sample(senders, a.max_senders))
     sset = set(senders)
     keep = [r for r in keep if r[4] in sset]
@@ -79,6 +82,21 @@ def main():
     hp.classify_code(rpc, c, senders)
     k0 = dict(c.execute("SELECT kind, COUNT(*) FROM wallets GROUP BY kind").fetchall())
     print(f"Sender wallet types (before 4337 check): {k0}", flush=True)
+    if a.wallets_only:
+        import csv as _csv
+        ok_ = "('7702','Safe','4337')"
+        with open("smart_wallets.csv", "w", newline="") as f:
+            w = _csv.writer(f)
+            w.writerow(["address", "account_type", "detail", "role"])
+            for addr, kind, detail in c.execute(
+                    f"SELECT addr, kind, detail FROM wallets WHERE kind IN {ok_} ORDER BY kind"):
+                w.writerow([hp.b2h(addr), kind, detail, "sender"])
+        with open("preview_meta.json", "w") as f:
+            json.dump({"mode": "wallets-only (no USDC-only check, no matching)",
+                       "senders_checked": len(senders), "senders_random_sample": sampled, "seed": a.seed,
+                       "wallet_types_found": k0, "minutes": round((time.time() - t0) / 60, 1)}, f, indent=2)
+        print("Wrote smart_wallets.csv (wallets-only). Preview finished.", flush=True)
+        return
     print("4337 check for sender contracts...", flush=True)
     hp.mark_4337(hs, c)
     ok = "('7702','Safe','4337')"
