@@ -59,3 +59,13 @@ python -u app.py          # then open http://localhost:8080/status?key=YOUR_KEY
 - Wallet type is read at the latest block, not at transfer time.
 - `match_probability` is a heuristic pattern score, not a calibrated probability.
 - Bands overlap in $50–$1,000; those rows are banded by the sender's median ticket (< $100 = B).
+
+## Preview on partial data
+
+While the main download runs, you can test the full filter chain on what has been downloaded so far:
+
+- `GET /preview/start?key=KEY&max_senders=20000` starts it (checks up to that many senders; a random sample if there are more)
+- `GET /preview?key=KEY` shows progress, the funnel, matched transfers and their volume
+- `GET /download/preview_candidates.csv?key=KEY` downloads the matched rows
+
+It reads the main database without changing it, and covers only the blocks downloaded so far.

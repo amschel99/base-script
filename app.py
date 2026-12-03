@@ -39,7 +39,8 @@ os.makedirs(DATA, exist_ok=True)
 STATE_FILE = os.path.join(DATA, "state.json")
 LOG_FILE = os.path.join(DATA, "pipeline.log")
 DB_FILE = os.path.join(DATA, "pull.db")
-FILES = {"candidates.csv": "candidates.csv", "funnel.csv": "funnel.csv", "sheet.xlsx": "base_usdc_remittance.xlsx"}
+FILES = {"candidates.csv": "candidates.csv", "funnel.csv": "funnel.csv", "sheet.xlsx": "base_usdc_remittance.xlsx",
+         "preview_candidates.csv": "preview/candidates.csv", "preview_funnel.csv": "preview/funnel.csv"}
 
 last_day = (datetime.strptime(END, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 86400)
 LAST_DAY = datetime.fromtimestamp(last_day, timezone.utc).strftime("%Y-%m-%d")
@@ -58,6 +59,9 @@ PHASES = [
 ]
 
 log_tail = deque(maxlen=2000)
+PREVIEW_DIR = os.path.join(DATA, "preview")
+preview_proc = None
+preview_tail = deque(maxlen=400)
 lock = threading.Lock()
 rate_samples = deque(maxlen=120)   # (time, next_block) for ETA
 
@@ -155,6 +159,36 @@ def run_pipeline():
     log("Pipeline finished. Downloads are ready.")
 
 
+def start_preview(max_senders):
+    global preview_proc
+    if preview_proc and preview_proc.poll() is None:
+        return False
+    preview_tail.clear()
+    cmd = [sys.executable, "-u", os.path.join(HERE, "preview.py"), "--db", DB_FILE, "--out", PREVIEW_DIR,
+           "--rpc", RPC, "--hypersync", HYPERSYNC, "--max-senders", str(max_senders),
+           "--start", START, "--end", END]
+    preview_proc = subprocess.Popen(cmd, cwd=DATA, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=os.environ.copy(), text=True, bufsize=1)
+
+    def pump(p):
+        buf = ""
+        while True:
+            ch = p.stdout.read(1)
+            if ch == "":
+                break
+            if ch in "\r\n":
+                if buf.strip():
+                    preview_tail.append(buf.strip())
+                buf = ""
+            else:
+                buf += ch
+        if buf.strip():
+            preview_tail.append(buf.strip())
+        preview_tail.append(f"[exit code {p.wait()}]")
+    threading.Thread(target=pump, args=(preview_proc,), daemon=True).start()
+    return True
+
+
 def db_progress():
     """Read progress of the USDC phase straight from pull.db (safe while it is being written)."""
     if not os.path.exists(DB_FILE):
@@ -236,6 +270,32 @@ class Handler(BaseHTTPRequestHandler):
                                           if os.path.isfile(os.path.join(DATA, f))) / 1e9, 2),
             }
             return self._send(200, json.dumps(body, indent=2))
+        if u.path == "/preview/start":
+            n = int(q.get("max_senders", ["20000"])[0])
+            started = start_preview(n)
+            return self._send(200, json.dumps({"started": started,
+                "note": "already running" if not started else "preview running on data downloaded so far",
+                "check": "/preview?key=..."}))
+        if u.path == "/preview":
+            running = bool(preview_proc and preview_proc.poll() is None)
+            res = {"running": running, "log": list(preview_tail)[-25:]}
+            mp = os.path.join(PREVIEW_DIR, "preview_meta.json")
+            if os.path.exists(mp):
+                res["meta"] = json.load(open(mp))
+            fp = os.path.join(PREVIEW_DIR, "funnel.csv")
+            if os.path.exists(fp) and not running:
+                import csv
+                res["funnel"] = list(csv.DictReader(open(fp, newline="")))
+                cp = os.path.join(PREVIEW_DIR, "candidates.csv")
+                if os.path.exists(cp):
+                    rows = list(csv.DictReader(open(cp, newline="")))
+                    res["matched_transfers"] = len(rows)
+                    res["matched_volume_usdc"] = round(sum(float(r["amount_usdc"]) for r in rows), 2)
+                    res["matched_sample"] = [{k: r[k] for k in ("block_time_utc", "tx_hash", "from", "to",
+                                              "amount_usdc", "band", "from_usdc_only", "to_usdc_only")}
+                                             for r in rows[:50]]
+                    res["download"] = "/download/preview_candidates.csv?key=..."
+            return self._send(200, json.dumps(res, indent=2))
         if u.path == "/peek":
             # latest raw transfers stored so far (unclassified: not yet filtered for wallet type or USDC-only)
             n = min(int(q.get("n", ["20"])[0]), 500)
@@ -274,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Disposition", f'attachment; filename="{FILES[name]}"')
+            self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(name)}"')
             self.send_header("Content-Length", str(os.path.getsize(fp)))
             self.end_headers()
             with open(fp, "rb") as f:
